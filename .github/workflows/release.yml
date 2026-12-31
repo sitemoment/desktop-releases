@@ -1,0 +1,289 @@
+# Builds SiteMoment Desktop for macOS, signs and notarizes it, and publishes it here. Run by hand:
+#
+#   gh workflow run release.yml -R sitemoment/desktop-releases -f tag=v0.1.3    build and publish a tag
+#   gh workflow run release.yml -R sitemoment/desktop-releases -f ref=<branch>  build only, publish nothing
+#
+# This repository is public, and so are its logs, caches and artifacts. The app's source is fetched
+# with a read-only deploy key, so: no build output in the logs (scripts/quiet.sh), no caches, and no
+# artifact but the finished files of a release. Never add a pull_request trigger.
+#
+# Repository secrets: SOURCE_REPO and SOURCE_KEY (a read-only deploy key of that repository),
+# MAC_CERT_P12_BASE64, MAC_CERT_PASSWORD, MAC_SIGN_IDENTITY, MAC_NOTARY_KEY_P8_BASE64,
+# MAC_NOTARY_KEY_ID, MAC_NOTARY_ISSUER_ID. Secret of the environment "release", which only the
+# publish job can read: UPDATE_SIGNING_KEY. Repository variable: UPDATE_PUBLIC_KEY.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and publish, e.g. v0.1.3
+        required: false
+        default: ''
+      ref:
+        description: Without a tag, the branch or commit to test-build (nothing is published)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      notes: ${{ steps.source.outputs.notes }}
+    steps:
+      - name: Everything a signed release needs is set
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+          MAC_NOTARY_KEY_P8_BASE64: ${{ secrets.MAC_NOTARY_KEY_P8_BASE64 }}
+          MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          missing=()
+          for name in SOURCE_REPO SOURCE_KEY MAC_CERT_P12_BASE64 MAC_CERT_PASSWORD MAC_SIGN_IDENTITY \
+            MAC_NOTARY_KEY_P8_BASE64 MAC_NOTARY_KEY_ID MAC_NOTARY_ISSUER_ID UPDATE_PUBLIC_KEY; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then echo "::error::not set: ${missing[*]}"; exit 1; fi
+      - name: Find the commit, the version and the release notes
+        id: source
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+          REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          key=$RUNNER_TEMP/source_key hosts=$RUNNER_TEMP/known_hosts
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$SOURCE_KEY" > "$key")
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
+          git init -q source && cd source
+          # Only the commit or tag itself, no files.
+          fetch() { git fetch -q --depth 1 --filter=tree:0 "git@github.com:$SOURCE_REPO.git" "$1" 2> /dev/null; }
+          if [ -z "$TAG" ]; then
+            if [ -z "$REF" ]; then echo "::error::give a tag to publish, or a ref to test-build"; exit 1; fi
+            fetch "$REF" || { echo "::error::can't read $REF: does it exist, and does SOURCE_KEY still work?"; exit 1; }
+            { echo "sha=$(git rev-parse 'FETCH_HEAD^{commit}')"; echo "version=0.0.0-ci.$GITHUB_RUN_NUMBER"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then echo "::error::$TAG is not a tag like v0.1.3"; exit 1; fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$TAG is already released; release a higher version"; exit 1
+          fi
+          fetch "refs/tags/$TAG:refs/tags/$TAG" || { echo "::error::can't read $TAG: is it pushed, and does SOURCE_KEY still work?"; exit 1; }
+          # The notes are public, so they come from the tag's own message, never from a commit.
+          if [ "$(git cat-file -t "refs/tags/$TAG")" != tag ]; then
+            echo "::error::$TAG is a lightweight tag; use git tag -a and write the release notes in it"; exit 1
+          fi
+          {
+            echo "sha=$(git rev-parse "refs/tags/$TAG^{commit}")"
+            echo "version=${TAG#v}"
+            echo "notes<<END_OF_NOTES_$GITHUB_RUN_ID"
+            git for-each-ref --format='%(contents:body)' "refs/tags/$TAG"
+            echo "END_OF_NOTES_$GITHUB_RUN_ID"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Test
+        working-directory: app
+        run: |
+          q=$GITHUB_WORKSPACE/ci/scripts/quiet.sh
+          "$q" "install wails3" go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          "$q" "frontend packages" npm --prefix frontend ci
+          (cd frontend && "$q" "bindings" npm run bindings && "$q" "frontend tests" npm test && "$q" "frontend build" npm run build)
+          "$q" "gofmt" bash -c 'test -z "$(gofmt -l . | grep -v "^frontend/")"'
+          "$q" "go vet" go vet ./...
+          "$q" "go test" go test -race ./...
+
+  build:
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 240 # Apple can take long to notarize
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/go.mod
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Prepare
+        working-directory: app
+        run: |
+          q=$GITHUB_WORKSPACE/ci/scripts/quiet.sh
+          "$q" "install wails3" go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          "$q" "frontend packages" npm --prefix frontend ci
+          "$q" "stamp version $VERSION" go run ./cmd/stamp-version "$VERSION"
+          "$q" "fetch kition" scripts/fetch-kition.sh
+      - name: Import the signing certificate and the notary key
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_NOTARY_KEY_P8_BASE64: ${{ secrets.MAC_NOTARY_KEY_P8_BASE64 }}
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          pw=$(openssl rand -hex 24)
+          echo "::add-mask::$pw"
+          security create-keychain -p "$pw" "$kc"
+          echo "MAC_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          printf '%s' "$MAC_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          printf '%s' "$MAC_NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          echo "MAC_NOTARY_KEY_FILE=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+      - name: Build, sign, notarize and package
+        working-directory: app
+        env:
+          REQUIRE_KITION: "1"
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+          MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+          MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
+        run: '"$GITHUB_WORKSPACE/ci/scripts/quiet.sh" "build, sign, notarize" wails3 task darwin:release'
+      - name: Check the app and the installer
+        working-directory: app
+        run: |
+          q=$GITHUB_WORKSPACE/ci/scripts/quiet.sh
+          app=bin/SiteMoment.app
+          kition=$app/Contents/Resources/kition/kition
+          dmg=bin/release/SiteMoment-macos-universal.dmg
+          for f in "$app/Contents/MacOS/sitemoment-desktop" "$kition"; do
+            for arch in x86_64 arm64; do lipo "$f" -verify_arch "$arch" || { echo "::error::$(basename "$f") lacks $arch"; exit 1; }; done
+          done
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' $app/Contents/Info.plist)" = "${VERSION%%-*}"
+          "$q" "app signature" codesign --verify --strict --verbose=2 "$app"
+          "$q" "kition signature" codesign --verify --strict "$kition"
+          "$q" "kition runs" "$kition" --version
+          "$q" "app notarization ticket" xcrun stapler validate "$app"
+          "$q" "installer notarization ticket" xcrun stapler validate "$dmg"
+          "$q" "Gatekeeper accepts the app" spctl --assess --type execute --verbose=2 "$app"
+          "$q" "Gatekeeper accepts the installer" spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          test "$(unzip -Z1 bin/release/SiteMoment-macos-universal.zip | cut -d/ -f1 | sort -u)" = "SiteMoment.app"
+          ls -l bin/release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.tag != ''
+        with:
+          name: macos
+          path: app/bin/release/*
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove the signing keychain and key
+        if: always()
+        run: |
+          if [ -n "${MAC_SIGN_KEYCHAIN:-}" ]; then security delete-keychain "$MAC_SIGN_KEYCHAIN" || true; fi
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
+
+  publish:
+    needs: [prepare, test, build]
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos
+          path: dist
+      - name: Sign the update and write the checksums
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "::error::UPDATE_SIGNING_KEY is not set on the environment \"release\""; exit 1; fi
+          q=$GITHUB_WORKSPACE/ci/scripts/quiet.sh
+          zip=SiteMoment-macos-universal.zip
+          test -s dist/$zip && test -s dist/SiteMoment-macos-universal.dmg
+          (cd app && "$q" "build updsign" go build -o "$RUNNER_TEMP/updsign" ./cmd/updsign)
+          cd dist
+          # Installed apps only trust UPDATE_PUBLIC_KEY, so a signature by another key must not go out.
+          "$q" "sign the update" "$RUNNER_TEMP/updsign" -sign -tag "$TAG" -name $zip $zip
+          "$q" "check the update signature" "$RUNNER_TEMP/updsign" -verify -pub "$UPDATE_PUBLIC_KEY" -tag "$TAG" -name $zip $zip
+          sha256sum SiteMoment-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          {
+            echo "**下载**：\`SiteMoment-macos-universal.dmg\`，macOS 12 以上，Apple 芯片和 Intel 都能用。打开后把 SiteMoment 拖进「应用程序」。"
+            if [ -n "$NOTES" ]; then printf '\n## 改动\n\n%s\n' "$NOTES"; fi
+            printf '\n%s\n' "\`SHA256SUMS\` 列出每个文件的 SHA-256，可以用来核对下载的文件。"
+          } > notes.md
+          flags=(--latest)
+          case "$VERSION" in *-*) flags=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --title "SiteMoment $VERSION" --notes-file notes.md "${flags[@]}"
