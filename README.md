@@ -6,8 +6,8 @@
 
 <p align="center">
   <a href="https://github.com/sitemoment/desktop-releases/releases/latest"><b>Download for macOS</b></a> ·
-  <a href="https://sitemoment.com/seo/download">Website</a> ·
-  <a href="https://sitemoment.com/seo/privacy">Privacy</a> ·
+  <a href="https://sitemoment.com/download">Website</a> ·
+  <a href="https://sitemoment.com/privacy">Privacy</a> ·
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
@@ -77,7 +77,7 @@ shasum -a 256 --ignore-missing -c SHA256SUMS
 
 - Site data stays in a database on your computer, and sign-in keys are kept in the macOS Keychain.
 - Access to Google Search Console and Google Analytics is read-only.
-- Data leaves your computer only for the features that need it, such as asking an AI model. The [privacy policy](https://sitemoment.com/seo/privacy) lists each case.
+- Data leaves your computer only for the features that need it, such as asking an AI model. The [privacy policy](https://sitemoment.com/privacy) lists each case.
 
 ## Price
 
